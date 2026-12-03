@@ -1,223 +1,136 @@
-$DebloatFolder = "C:\ProgramData\Debloat"
-If (Test-Path $DebloatFolder) {
-    Write-Output "$DebloatFolder exists. Skipping."
+<#
+.SYNOPSIS
+Intune platform-script wrapper that downloads DebloatWindows.zip, verifies it and runs DebloatWindows.ps1 as SYSTEM.
+
+.NOTES
+Security revision (2026-12-03):
+  - C:\ProgramData\Debloat is hardened before use (junctions removed, owner and ACL reset to SYSTEM and
+    Administrators by SID), so a standard user cannot pre-create it and swap the script before it runs.
+  - The downloaded DebloatWindows.zip must match $ExpectedZipSha256. If anyone changes the zip on GitHub
+    (including a compromised account or token), devices refuse to run it instead of running it as SYSTEM.
+  - DebloatWindows.ps1 is started with the call operator and named parameters instead of Invoke-Expression.
+
+Release process: after committing a new DebloatWindows.zip, run
+  (Get-FileHash .\DebloatWindows.zip -Algorithm SHA256).Hash
+put the value in $ExpectedZipSha256 below and re-upload this script to Intune.
+#>
+param ()
+
+$ErrorActionPreference = 'Stop'
+
+# ---- Settings ------------------------------------------------------------------------------------
+# Apps to keep (comma-separated), apps to add to the bloat list (comma-separated), scheduled tasks to remove.
+$WhitelistApps  = ''
+$BloatApps      = ''
+$TasksToRemove  = @()
+$StartMenuReset = 'true'
+
+$ZipUrl            = 'https://github.com/TiQHUB/Debloat-Windows/raw/main/DebloatWindows.zip'
+$ExpectedZipSha256 = '2EFB246DD7A88D71CDED6E1EB59139A71C478A0AC3D4B9D4A3B8B77BCC0963CE'
+
+$DebloatFolder = Join-Path -Path $env:ProgramData -ChildPath 'Debloat'
+$SidSystem     = '*S-1-5-18'
+$SidAdmins     = '*S-1-5-32-544'
+
+function Invoke-Icacls {
+    [CmdletBinding()]
+    param ([Parameter(Mandatory)][string[]]$Arguments)
+    $Output = & "$env:SystemRoot\System32\icacls.exe" @Arguments 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "icacls $($Arguments -join ' ') failed ($LASTEXITCODE): $Output" }
 }
-Else {
-    Write-Output "The folder '$DebloatFolder' doesn't exist. This folder will be used for storing logs created after the script runs. Creating now."
-    Start-Sleep 1
-    New-Item -Path "$DebloatFolder" -ItemType Directory
-    Write-Output "The folder $DebloatFolder was successfully created."
+
+function Remove-ReparsePoint {
+    <# Deletes junctions/symlinks anywhere under $Path without following them. #>
+    [CmdletBinding()]
+    param ([Parameter(Mandatory)][string]$Path)
+    foreach ($Directory in [System.IO.Directory]::GetDirectories($Path)) {
+        if ([System.IO.File]::GetAttributes($Directory) -band [System.IO.FileAttributes]::ReparsePoint) {
+            [System.IO.Directory]::Delete($Directory, $false)
+        }
+        else {
+            Remove-ReparsePoint -Path $Directory
+        }
+    }
+    foreach ($File in [System.IO.Directory]::GetFiles($Path)) {
+        if ([System.IO.File]::GetAttributes($File) -band [System.IO.FileAttributes]::ReparsePoint) {
+            [System.IO.File]::Delete($File)
+        }
+    }
 }
 
-$templateFilePath = "C:\ProgramData\Debloat"
+function Initialize-SecureFolder {
+    <# Creates $Path, or takes back an existing one, so that only SYSTEM and Administrators can write to it. #>
+    [CmdletBinding()]
+    param ([Parameter(Mandatory)][string]$Path)
 
-$zipUrl = "https://github.com/TiQHUB/Debloat-Windows/raw/main/DebloatWindows.zip"
-$zipPath = "$templateFilePath\DebloatWindows.zip"
-$extractPath = "$templateFilePath"
+    if (Test-Path -LiteralPath $Path) {
+        $Item = Get-Item -LiteralPath $Path -Force
+        if (-not $Item.PSIsContainer) {
+            Remove-Item -LiteralPath $Path -Force
+        }
+        elseif ($Item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            # Directory.Delete(path, $false) removes the junction/symlink itself, never the target's contents.
+            [System.IO.Directory]::Delete($Path, $false)
+        }
+    }
+    if (-not (Test-Path -LiteralPath $Path)) {
+        New-Item -Path $Path -ItemType Directory -Force | Out-Null
+    }
+    Remove-ReparsePoint -Path $Path
 
-Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath
-Expand-Archive -Path $zipPath -DestinationPath $extractPath -Force
+    # /L acts on links themselves instead of following them.
+    Invoke-Icacls -Arguments @($Path, '/setowner', $SidAdmins, '/T', '/C', '/L', '/Q')
+    Invoke-Icacls -Arguments @($Path, '/inheritance:r', '/grant:r', "${SidSystem}:(OI)(CI)F", "${SidAdmins}:(OI)(CI)F", '/Q')
+    if (Get-ChildItem -LiteralPath $Path -Force) {
+        Invoke-Icacls -Arguments @("$Path\*", '/reset', '/T', '/C', '/L', '/Q')
+    }
 
-
-# Define apps to whitelist (comma-separated)
-$whitelistApps = ""
-
-# Define apps to bloat (comma-separated)
-$bloatApps = ""
-
-# Define scheduled tasks to remove (empty by default).  Comma separated
-$tasksToRemove = @() -join ','
-
-# Allow start menu reset
-$startMenuReset = $true
-
-# Build the arguments string with both parameters
-$arguments = " -customwhitelist `"$whitelistApps`" -custombloatlist `"$bloatApps`" -AllowStartMenuReset $startMenuReset"
-
-# Only add the TasksToRemove parameter if there are tasks to remove
-if ($tasksToRemove) {
-    $arguments += " -TasksToRemove `"$tasksToRemove`""
+    # Verify: nobody other than SYSTEM/Administrators may hold write-type rights.
+    $Allowed = @('S-1-5-18', 'S-1-5-32-544')
+    $Acl = Get-Acl -LiteralPath $Path
+    $WriteRights = [System.Security.AccessControl.FileSystemRights]'Write, Modify, FullControl, ChangePermissions, TakeOwnership, Delete'
+    foreach ($Rule in $Acl.Access) {
+        $Sid = $Rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+        if ($Rule.AccessControlType -eq 'Allow' -and ($Rule.FileSystemRights -band $WriteRights) -and $Sid -notin $Allowed) {
+            throw "Unexpected write access for $($Rule.IdentityReference) on $Path after hardening."
+        }
+    }
 }
 
-$pathwithfile = "$templateFilePath\DebloatWindows.ps1"
+try {
+    if ($ExpectedZipSha256 -notmatch '^[A-Fa-f0-9]{64}$') {
+        throw 'ExpectedZipSha256 is not set. Set it to the SHA-256 of the released DebloatWindows.zip before deploying.'
+    }
 
-# Execute the script with parameters
-invoke-expression -Command "$pathwithfile $arguments"
+    Initialize-SecureFolder -Path $DebloatFolder
 
-# SIG # Begin signature block
-# MIIgyAYJKoZIhvcNAQcCoIIguTCCILUCAQExDzANBglghkgBZQMEAgEFADB5Bgor
-# BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCD73gRrh7DJoUqB
-# F3PFSONdQQrbwhFVaYLrPz8TiEfivaCCGXgwggZkMIIETKADAgECAhAS8XA+9Ydg
-# /3YhZAcZstc+MA0GCSqGSIb3DQEBCwUAMFYxCzAJBgNVBAYTAlBMMSEwHwYDVQQK
-# ExhBc3NlY28gRGF0YSBTeXN0ZW1zIFMuQS4xJDAiBgNVBAMTG0NlcnR1bSBDb2Rl
-# IFNpZ25pbmcgMjAyMSBDQTAeFw0yNjA3MDIxNTEwMjdaFw0yNzA3MDIxNTEwMjZa
-# MIGJMQswCQYDVQQGEwJHQjEWMBQGA1UECAwNVHluZSBhbmQgV2VhcjEUMBIGA1UE
-# BwwLV2hpdGxleSBCYXkxHjAcBgNVBAoMFU9wZW4gU291cmNlIERldmVsb3BlcjEs
-# MCoGA1UEAwwjT3BlbiBTb3VyY2UgRGV2ZWxvcGVyIEFuZHJldyBUYXlsb3IwggGi
-# MA0GCSqGSIb3DQEBAQUAA4IBjwAwggGKAoIBgQCnCgy7kRK+oRemFk4QvTO7tPjN
-# TA9/UDqFIBhBgPQQpu/MjCb+st6cWBaBn/+sVLfBldlLGw6tI5XPNH/eKCRPdTjj
-# XLcSp+qy8eGF2MV0Puh9MsApKnMQX2ouSbplty7+yZ/IA0JisxbhKxlOhah8B1bP
-# AZMz9P+ATFwMOooiGDEiNsLnfcGwRciFAUNJjiqiYQ9TAzc1MACVjJcIzaydMPRl
-# O/kKWXgkz1jrHIrKIOkCnRl++x46zsSmkgCsohM/xsTbDtpDm/eiQxl99w1fXZti
-# d+UegobNMf1Xbt5S4G/by0DVxg5Yvf7sUJwhOicsAWuTACPeLPhjJugaJEyKuJcT
-# wjJ7pYAYuPoU6WjR1nlbWPqM2xD7pxPkWELugomZFlatmcxFghjgezXWl8TPh2kk
-# DOc2amMNaWy5w/2EfVNahyD0+sAseHQNn2vSKO0fDbIxH4BHAncyXmxRXB/1m3DB
-# /16fUJl6/9m/n6eS9E/f6exlKP7PL9iMKm46J10CAwEAAaOCAXgwggF0MAwGA1Ud
-# EwEB/wQCMAAwPQYDVR0fBDYwNDAyoDCgLoYsaHR0cDovL2Njc2NhMjAyMS5jcmwu
-# Y2VydHVtLnBsL2Njc2NhMjAyMS5jcmwwcwYIKwYBBQUHAQEEZzBlMCwGCCsGAQUF
-# BzABhiBodHRwOi8vY2NzY2EyMDIxLm9jc3AtY2VydHVtLmNvbTA1BggrBgEFBQcw
-# AoYpaHR0cDovL3JlcG9zaXRvcnkuY2VydHVtLnBsL2Njc2NhMjAyMS5jZXIwHwYD
-# VR0jBBgwFoAU3XRdTADbe5+gdMqxbvc8wDLAcM0wHQYDVR0OBBYEFG9R7EL/FSag
-# C7ZtvLrCU/kyCr6dMEsGA1UdIAREMEIwCAYGZ4EMAQQBMDYGCyqEaAGG9ncCBQEE
-# MCcwJQYIKwYBBQUHAgEWGWh0dHBzOi8vd3d3LmNlcnR1bS5wbC9DUFMwEwYDVR0l
-# BAwwCgYIKwYBBQUHAwMwDgYDVR0PAQH/BAQDAgeAMA0GCSqGSIb3DQEBCwUAA4IC
-# AQB5xXYlb0U8hHXmEpFcJg5ptU8YSPwNX9MV5w7RUvBihhAtqrFxeQg5LAMadlox
-# RwroBMakQX73lGn3o70fkGaZDvaFOjdQL41lRdltzb76Vii0aBHcz7+MTCifhwwX
-# zE/OerGhkRjfr2KqxMOtrnS7KGlJBQU//870FINT2l0RhnEX9dvG0UwZrjWifART
-# VP3pk99cO3jJ4T4xmI52+RS7O6EUOKcPLYK//LDkaqpmnzD0XuEf5w/wN7217y7I
-# 3PV2WlSd+/CSwlhSj93hqkwyBYlLbzTZl4WMkdrhXCDGjd8iR5t+U7IvDVERJA+1
-# IuYoFiF+E19KnE0vPN7k8Vznwa+Vo96QmgmRHiDh+qEBAXCYZdZrZb6iiBclnvHy
-# OuoD3BWj/mYjpVXCWd1LJ9Qq07m6dHdkj93vR4/b+WpiVHOFpu9dXVnRAKZes5cZ
-# 28JZuU+RZHzRBuYVjTPJ21Jk4+qrjlTaPNxKco7QQb0Ljk2VANFAInO9aLGkw83G
-# +1GK4pFCDyJ3XtbAdKtwYtDUOxAidODWbEWoKnchVHMiyCCu6/Tjb9qKE90j/zSz
-# LBqgTQM/1L65n9xEbcY9WMkBO2rkVAsHP49R6yGYSfbT4D8vasreRzy9G1Sh4cMi
-# NpR0JT/W9+YiLbK840tf6jDKVwizpeZ4dZ7H1JtCW4gEPDCCBckwggSxoAMCAQIC
-# EBu1jyUq3yMASSjJrj1+7ScwDQYJKoZIhvcNAQEMBQAwfjELMAkGA1UEBhMCUEwx
-# IjAgBgNVBAoTGVVuaXpldG8gVGVjaG5vbG9naWVzIFMuQS4xJzAlBgNVBAsTHkNl
-# cnR1bSBDZXJ0aWZpY2F0aW9uIEF1dGhvcml0eTEiMCAGA1UEAxMZQ2VydHVtIFRy
-# dXN0ZWQgTmV0d29yayBDQTAeFw0yMTA1MzEwNjQzMDZaFw0yOTA5MTcwNjQzMDZa
-# MIGAMQswCQYDVQQGEwJQTDEiMCAGA1UEChMZVW5pemV0byBUZWNobm9sb2dpZXMg
-# Uy5BLjEnMCUGA1UECxMeQ2VydHVtIENlcnRpZmljYXRpb24gQXV0aG9yaXR5MSQw
-# IgYDVQQDExtDZXJ0dW0gVHJ1c3RlZCBOZXR3b3JrIENBIDIwggIiMA0GCSqGSIb3
-# DQEBAQUAA4ICDwAwggIKAoICAQC9+Xj45tWADGSdhhuWZGc/IjoedQF97/tcZ4zJ
-# zFxrqZHmuULlIEub2pt7uZld2ZuAS9eEQCsn0+i6MLs+CRqnSZXvK0AkwpfHp+6b
-# Je+oCgCXhVqqndwpyeI1B+twTUrWwbNWuKFBOJvR+zF/j+Bf4bE/D44WSWDXBo0Y
-# +aomEKsq09DRZ40bRr5HMNUuctHFY9rnY3lEfktjJImGLjQ/KUxSiyqnwOKRKIm5
-# wFv5HdnnJ63/mgKXwcZQkpsCLL2puTRZCr+ESv/f/rOf69me4Jgj7KZrdxYq28yt
-# Oxykh9xGc14ZYmhFV+SQgkK7QtbwYeDBoz1mo130GO6IyY0XRSmZMnUCMe4pJshr
-# Aua1YkV/NxVaI2iJ1D7eTiew8EAMvE0Xy02isx7QBlrd9pPPV3WZ9fqGGmd4s7+W
-# /jTcvedSVuWz5XV710GRBdxdaeOVDUO5/IOWOZV7bIBaTxNyxtd9KXpEulKkKtVB
-# Rgkg/iKgtlswjbyJDNXXcPiHUv3a76xRLgezTv7QCdpw75j6VuZt27VXS9zlLCUV
-# yJ4ueE742pyehizKV/Ma5ciSixqClnrDvFASadgOWkaLOusm+iPJtrCBvkIApPjW
-# /jAux9JG9uWOdf3yzLnQh1vMBhBgu4M1t15n3kfsmUjxpKEV/q2MYo45VU85Frmx
-# Y53/twIDAQABo4IBPjCCATowDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4EFgQUtqFU
-# OQLDoD+Oirz61PgcptE6Dv0wHwYDVR0jBBgwFoAUCHbNywf/JPbFze27kLzihDdG
-# dfcwDgYDVR0PAQH/BAQDAgEGMC8GA1UdHwQoMCYwJKAioCCGHmh0dHA6Ly9jcmwu
-# Y2VydHVtLnBsL2N0bmNhLmNybDBrBggrBgEFBQcBAQRfMF0wKAYIKwYBBQUHMAGG
-# HGh0dHA6Ly9zdWJjYS5vY3NwLWNlcnR1bS5jb20wMQYIKwYBBQUHMAKGJWh0dHA6
-# Ly9yZXBvc2l0b3J5LmNlcnR1bS5wbC9jdG5jYS5jZXIwOQYDVR0gBDIwMDAuBgRV
-# HSAAMCYwJAYIKwYBBQUHAgEWGGh0dHA6Ly93d3cuY2VydHVtLnBsL0NQUzANBgkq
-# hkiG9w0BAQwFAAOCAQEAUcKhWBYiEIv8hjHUwjLTXPhLoi9qPk34qwge7dXo+ucI
-# Dey3xh4OsnUFerEL+td0agAGH6TOqvJrfdgRwBEI1A5NYcU6qPqx4eOY6uJj/UH1
-# k30NvF2SO5GaZbrQX0y+TI1oAxAW1fHQBIqFM/k351suJmlCPLrNvNR66U2d2udD
-# +2NSgIUExCWVVfB+p58BxVso+ODOhnCmJzs5+zgumFNlInUt1/bdIiKRluvdaO0/
-# oxmX0zsliOw2Ej2pfs4CjQWakqcnbkWynGKGNw2kM47XqE7QShdDTMXxp2zSHlhs
-# FFF+ilSh9u+feXpdgZoWkA/hu/FKAPn53b7tquzOCjCCBrkwggShoAMCAQICEQDn
-# /2nHOzXOS5Em2HR8aKWHMA0GCSqGSIb3DQEBDAUAMIGAMQswCQYDVQQGEwJQTDEi
-# MCAGA1UEChMZVW5pemV0byBUZWNobm9sb2dpZXMgUy5BLjEnMCUGA1UECxMeQ2Vy
-# dHVtIENlcnRpZmljYXRpb24gQXV0aG9yaXR5MSQwIgYDVQQDExtDZXJ0dW0gVHJ1
-# c3RlZCBOZXR3b3JrIENBIDIwHhcNMjEwNTE5MDUzMjA3WhcNMzYwNTE4MDUzMjA3
-# WjBWMQswCQYDVQQGEwJQTDEhMB8GA1UEChMYQXNzZWNvIERhdGEgU3lzdGVtcyBT
-# LkEuMSQwIgYDVQQDExtDZXJ0dW0gVGltZXN0YW1waW5nIDIwMjEgQ0EwggIiMA0G
-# CSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQDpEh8ENe25XXrFppVBvoplf0530W0l
-# ddNmjtv4YSh/f7eDQKFaIqc7tHj7ox+u8vIsJZlroakUeMS3i3T8aJRC+eQs4FF0
-# GqvkM6+WZO8kmzZfxmZaBYmMLs8FktgFYCzywmXeQ1fEExflee2OpbHVk665eXRH
-# jH7MYZIzNnjl2m8Hy8ulB9mR8wL/W0v0pjKNT6G0sfrx1kk+3OGosFUb7yWNnVkW
-# KU4qSxLv16kJ6oVJ4BSbZ4xMak6JLeB8szrK9vwGDpvGDnKCUMYL3NuviwH1x4gZ
-# G0JAXU3x2pOAz91JWKJSAmRy/l0s0l5bEYKolg+DMqVhlOANd8Yh5mkQWaMEvBRE
-# /kAGzIqgWhwzN2OsKIVtO8mf5sPWSrvyplSABAYa13rMYnzwfg08nljZHghquCJY
-# Ca/xHK9acev9UD7Y+usr15d7mrszzxhF1JOr1Mpup2chNSBlyOObhlSO16rwrffV
-# rg/SzaKfSndS5swRhr8bnDqNJY9TNyEYvBYpgF95K7p0g4LguR4A++Z1nFIHWVY5
-# v0fNVZmgzxD9uVo/gta3onGOQj3JCxgYx0KrCXu4yc9QiVwTFLWbNdHFSjBCt5/8
-# Q9pLuRhVocdCunhcHudMS1CGQ/Rn0+7P+fzMgWdRKfEOh/hjLrnQ8BdJiYrZNxvI
-# OhM2aa3zEDHNwwIDAQABo4IBVTCCAVEwDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4E
-# FgQUvlQCL79AbHNDzqwJJU6eQ0Qa7uAwHwYDVR0jBBgwFoAUtqFUOQLDoD+Oirz6
-# 1PgcptE6Dv0wDgYDVR0PAQH/BAQDAgEGMBMGA1UdJQQMMAoGCCsGAQUFBwMIMDAG
-# A1UdHwQpMCcwJaAjoCGGH2h0dHA6Ly9jcmwuY2VydHVtLnBsL2N0bmNhMi5jcmww
-# bAYIKwYBBQUHAQEEYDBeMCgGCCsGAQUFBzABhhxodHRwOi8vc3ViY2Eub2NzcC1j
-# ZXJ0dW0uY29tMDIGCCsGAQUFBzAChiZodHRwOi8vcmVwb3NpdG9yeS5jZXJ0dW0u
-# cGwvY3RuY2EyLmNlcjA5BgNVHSAEMjAwMC4GBFUdIAAwJjAkBggrBgEFBQcCARYY
-# aHR0cDovL3d3dy5jZXJ0dW0ucGwvQ1BTMA0GCSqGSIb3DQEBDAUAA4ICAQC4k1l3
-# yUwV/ZQHCKCneqAs8EGTnwEUJLdDpokN/dMhKjK0rR5qX8nIIHzxpQR3TAw2IRw1
-# Uxsr2PliG3bCFqSdQTUbfaTq6V3vBzEebDru9QFjqlKnxCF2h1jhLNFFplbPJiW+
-# JSnJTh1fKEqEdKdxgl9rVTvlxfEJ7exOn25MGbd/wGPwuSmMxRJVO0wnqgS7kmoJ
-# jNF9zqeehFSDDP8ZVkWg4EZ2tIS0M3uZmByRr+1Lkwjjt8AtW83mVnZTyTsOb+FN
-# fwJY7DS4FmWhkRbgcHRetreoTirPOr/ozyDKhT8MTSTf6Lttg6s6T/u08mDWw6HK
-# 04ZRDfQ9sb77QV8mKgO44WGP31vXnVKoWVJpFBjPvjL8/Zck/5wXX2iqjOaLStFO
-# R/IQki+Ehn4zlcgVm22ZVCBPF+l8nAwUUShCtKuSU7GmZLKCmmxQMkSiWILTm8Et
-# VD6AxnJhoq8EnhjEEyUoflkeRF2WhFiVQOmWTwZRr44IxWGkNJC6tTorW5rl2Zl+
-# 2e9JLPYf3pStAPMDoPKIjVXd6NW2+fZrNUBeDo2eOa5Fn7Brs/HLQff5Xgris5Me
-# UbdVgDrF8uxO6cLPvZPo63j62SsNg55pTWk9fUIF9iPoRbb4QurjoY/woI1RAOKt
-# YtTic6aAJq3u83RIPpGXBSJKwx4KJAOZnCDCtTCCBoIwggRqoAMCAQICECjwd8Ec
-# Nr3+X3QyR3AnLgMwDQYJKoZIhvcNAQEMBQAwVjELMAkGA1UEBhMCUEwxITAfBgNV
-# BAoTGEFzc2VjbyBEYXRhIFN5c3RlbXMgUy5BLjEkMCIGA1UEAxMbQ2VydHVtIFRp
-# bWVzdGFtcGluZyAyMDIxIENBMB4XDTI2MDMxMTA3MzQ1NFoXDTM2MDIyNzA3MzQ1
-# NFowUDELMAkGA1UEBhMCUEwxITAfBgNVBAoMGEFzc2VjbyBEYXRhIFN5c3RlbXMg
-# Uy5BLjEeMBwGA1UEAwwVQ2VydHVtIFRpbWVzdGFtcCAyMDI2MIICIjANBgkqhkiG
-# 9w0BAQEFAAOCAg8AMIICCgKCAgEAuL3N8HD7EjXaGLYX241AE05JORMiLXd+6HcO
-# JbJsjnf3ZsF8nDq07vMOztSo/+t6NV/jEVNTdc04+y44WQ/lI8WydbCfdUkv42E2
-# Gy66O9ixC1pCe82jXCTjqt5ODCzUvw4UR0prGDKpPjM5DHzWYvA1lKpc1T1Gtv2g
-# AlYkXgzJ3P4LV5u7QPT6+Aze2oBDxNTbTd+qAoI+oh0eWhoWof17JH7y2embLaGe
-# c3n1k62ay4d5HB/mJM6GWF/R3+qqq4s5IgY+AZUvUePlcFSjHY4Tu1BGv6X/HE1s
-# vo67AE7gBrYRu7FiDftyle/mLb+VMvg0BIH925/1bh+MDdGj4Y/5sLnifY5iIzcK
-# rzP3Z6PHwXkdY7Z7j/vl4L3kH20zD96rvXT0YPJbb7a63kGfSjwxclMRGTLKy1Zu
-# pydSSiYD3up+IMLC+la44x19M6Sxd71L7EPE4loJuLJOK+A+6XFxP619BNFcGvlT
-# C0+9z4g2dp84SKXNUcDXW2/6kdzKWvLEFzTxxSKF/+22qRlLRubHdXFBrLy6iFpO
-# nT/8QID29gZbnVIp0kwmFe8rIh0EvLxZg1yFO3zJEhO/0B3GD0moa6OH5Oc/Vtbd
-# pCMW2USXtLOA14jw5UD8IkBZZS5FPcC71Og6kfL9+WuuSeE3iF4TDv/ogsy/gdKy
-# PRhnii0CAwEAAaOCAVAwggFMMHUGCCsGAQUFBwEBBGkwZzA7BggrBgEFBQcwAoYv
-# aHR0cDovL3N1YmNhLnJlcG9zaXRvcnkuY2VydHVtLnBsL2N0c2NhMjAyMS5jZXIw
-# KAYIKwYBBQUHMAGGHGh0dHA6Ly9zdWJjYS5vY3NwLWNlcnR1bS5jb20wHwYDVR0j
-# BBgwFoAUvlQCL79AbHNDzqwJJU6eQ0Qa7uAwDAYDVR0TAQH/BAIwADA5BgNVHR8E
-# MjAwMC6gLKAqhihodHRwOi8vc3ViY2EuY3JsLmNlcnR1bS5wbC9jdHNjYTIwMjEu
-# Y3JsMBYGA1UdJQEB/wQMMAoGCCsGAQUFBwMIMA4GA1UdDwEB/wQEAwIHgDAiBgNV
-# HSAEGzAZMAgGBmeBDAEEAjANBgsqhGgBhvZ3AgUBCzAdBgNVHQ4EFgQUIzlqKKua
-# Eqekp/If+UWav43+ggMwDQYJKoZIhvcNAQEMBQADggIBAGb+k5usC95OpgU8JK2H
-# E1XAEdNbhN+4FBjYoYJ0yUfoAuNU9h/ZcBE0YxNdJxHQlDb9zYvEumgceFHDEV/d
-# 33fcOEVLXrmtiPqI9JAqbjWtz0AylMKMx2ZqLVor2jzvSk7NPMtGFYVUjGb7lB/6
-# 3hXnPXi0+hSwBZ19EoPVnO/N97kAeUT2vE5lwZE6JQvGzcR1/tknxFkjSPMP2O6P
-# agRfZdLsFUq40IrVbSHWaNqm/TbzKqjxS1mHn/UhvjxjKnzwENhKGHk9IZRS5Lm1
-# hdV9x24g8F7c901NhFh1PlU3GTAuCMzMhyv/pIfZ96MUkOOcLGO9cu5qsSsmD8h0
-# j6Fd0YgENU4a/XOuQXiS2hC8VkinkMgBiHQbDJSFzzuqqflRphOPb6LKIENI2Hto
-# YKuS4CeqDtCHt+uFf5CEwZ4n1Kkumcbvqo3zmEvKO9hHqBFiItOPwbh/GOpXjTT9
-# u4/DSsGj3IlnKr/xwZ0I4s85h/2ql59Nytkp472mD5QkfHxQAFtpOqLNHGbyxRIT
-# JxxwIIWEiK3cAj/fAa5I4AN6IDrvo1xDv52w/Thi/O903ulNk3KDrvZakEMl2DR4
-# i0eXjKia814g5aHWqzhCo5bpMjw5yyLi5INMuivEtQOcFPApDPOnF3VhRy0SBGHf
-# ZHQn0WQWR4Su4lT3hGWMWvW4MYIGpjCCBqICAQEwajBWMQswCQYDVQQGEwJQTDEh
-# MB8GA1UEChMYQXNzZWNvIERhdGEgU3lzdGVtcyBTLkEuMSQwIgYDVQQDExtDZXJ0
-# dW0gQ29kZSBTaWduaW5nIDIwMjEgQ0ECEBLxcD71h2D/diFkBxmy1z4wDQYJYIZI
-# AWUDBAIBBQCggYgwGQYJKoZIhvcNAQkDMQwGCisGAQQBgjcCAQQwHAYJKoZIhvcN
-# AQkFMQ8XDTI2MDgyNTE2MTUyOVowHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQBgjcC
-# ARUwLwYJKoZIhvcNAQkEMSIEIAWn6zNqs4GqUmMMKRCaUScX10n7PkvHBPYsjsnE
-# VDC7MA0GCSqGSIb3DQEBAQUABIIBgGxGvvZz6bZRsC8Wf3AJbB/Beev0ef+zzoq6
-# nXrBJpdymcB4dOllkF96Ne9Sfv7LblPIkeAhgJ9wIRO1ROsr8Ic/5OeXUhcdkeEm
-# K+C130aUkFCJq2/BxYCSRSafj+TUz3EpIGQEk91f8ZwIhJWwVX045ibMp7q32O+M
-# jEptjr8DUv9rM1J4+QRs/t+R4NBHB5EWOYKDOBM9x1IfGb2rTIt5r2+/uRUfvDBO
-# XNHP8xDHq8g46cQHmAvTXbjBLp2f0BfH9JLGIUAkZsMR5v65LnfguIKECG1Q2njB
-# y0yd17mZ97Ptu3K3XYxlsJyMBdTmLy2W4t1a6rxGexI5hJxfZN52T8PDI6vcLH5A
-# naTOn/fK+TjmAQx9U4iUjt88FKvkp4UuMRC8es6eKoxTM6uj/7cAbfDc07zNww0v
-# 30YHRXQ8JX5Ba9pX09B2YBl7mf1lheyEL2J+GiIwTPd5AVXJP3EJoeFA1nJsz+SI
-# sb5QPFRjsHs5uBaSLSC+cWdRkKBY7KGCBAIwggP+BgkqhkiG9w0BCQYxggPvMIID
-# 6wIBATBqMFYxCzAJBgNVBAYTAlBMMSEwHwYDVQQKExhBc3NlY28gRGF0YSBTeXN0
-# ZW1zIFMuQS4xJDAiBgNVBAMTG0NlcnR1bSBUaW1lc3RhbXBpbmcgMjAyMSBDQQIQ
-# KPB3wRw2vf5fdDJHcCcuAzANBglghkgBZQMEAgIFAKCCAVYwGgYJKoZIhvcNAQkD
-# MQ0GCyqGSIb3DQEJEAEEMBwGCSqGSIb3DQEJBTEPFw0yNjA4MjUxNjE1MzBaMDcG
-# CyqGSIb3DQEJEAIvMSgwJjAkMCIEIIW+kOEK0kONfMkotq9IsJqyCBd87PiwEmxY
-# 05EFJcQ8MD8GCSqGSIb3DQEJBDEyBDC2KMl49tMxxFMb9kZaEm5JigfxnT2ZbY4W
-# j565ZW2MOh82GBKnt0bpwy4iOr/aTF4wgZ8GCyqGSIb3DQEJEAIMMYGPMIGMMIGJ
-# MIGGBBRXFGhBDKha80JO+RZKUTYQ9NONmDBuMFqkWDBWMQswCQYDVQQGEwJQTDEh
-# MB8GA1UEChMYQXNzZWNvIERhdGEgU3lzdGVtcyBTLkEuMSQwIgYDVQQDExtDZXJ0
-# dW0gVGltZXN0YW1waW5nIDIwMjEgQ0ECECjwd8EcNr3+X3QyR3AnLgMwDQYJKoZI
-# hvcNAQEBBQAEggIAMfEeytt9NcuodmquTr4O9jTiP84Jge1fK4wy6SjI/Q/w8voi
-# VCRdoN1+VcUGQZohUsHvJIUNyJ9/qqVJueKVcdARcIqTAYLlXz8XYuQKvhVZ/txM
-# MnVz1/2NVMWx9XyTJqyKSjVqC4Oh7sinDdFzOSS466LcZrPTPxp31WnVIWKgsmD7
-# kgbYohAnh8Hha0TXR6bpuNBUqk3ByXBBTIwMXV0ALmNoOVlwGy72wLQZVhvjrWim
-# MxYshpEjThp3w19sQghRICfZB3n0GnUv2+9ZcjKgMgdvAEY7XHTWnyxbEUkyVNic
-# pfj/G5+ZBznMtJicHLROB+zbZY1g6Bg/0enBcztUG9UKX9Xs2ruHB0OB4pQjtcKa
-# Uxeo1JvToiKUrJfxR9qJSevWxyJGesrx4H0mNZluGMsggCelleu5aFdanBB8jHsM
-# C3zRW4efcYhMr4eWFFp12603MibjMeQKNlIEs4gUv0eq7towwsV6Ta4Hhdf83/QC
-# +Pepf3pS/ThV4NAe6MAlcqSAoF47QU+gX06778IXARVRyLCfz4uHTOAw+0uBfwAD
-# XqB9Mz48RQAIwYiz3v6tpFIhkdVlzow2bEAWZf7VsGUpoP42a6IVrxw2YrqWqOJB
-# kMT2Hz3rMD3JnK+U9rUMi8vz/nX3B++44cbQTm9iRW1PIiKlHzchueKBdPc=
-# SIG # End signature block
+    $ZipPath    = Join-Path -Path $DebloatFolder -ChildPath 'DebloatWindows.zip'
+    $ScriptPath = Join-Path -Path $DebloatFolder -ChildPath 'DebloatWindows.ps1'
+    foreach ($Stale in @($ZipPath, $ScriptPath)) {
+        if (Test-Path -LiteralPath $Stale) { Remove-Item -LiteralPath $Stale -Force }
+    }
+
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    Invoke-WebRequest -Uri $ZipUrl -OutFile $ZipPath -UseBasicParsing
+
+    $ActualHash = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash
+    if ($ActualHash -ne $ExpectedZipSha256.ToUpperInvariant()) {
+        Remove-Item -LiteralPath $ZipPath -Force
+        throw "DebloatWindows.zip hash mismatch (expected $ExpectedZipSha256, got $ActualHash). Not running it."
+    }
+
+    Expand-Archive -LiteralPath $ZipPath -DestinationPath $DebloatFolder -Force
+    if (-not (Test-Path -LiteralPath $ScriptPath -PathType Leaf)) { throw 'DebloatWindows.ps1 is missing from the verified zip.' }
+
+    $DebloatParameters = @{ AllowStartMenuReset = $StartMenuReset }
+    if ($WhitelistApps) { $DebloatParameters['customwhitelist'] = $WhitelistApps }
+    if ($BloatApps)     { $DebloatParameters['custombloatlist'] = $BloatApps }
+    if ($TasksToRemove) { $DebloatParameters['TasksToRemove']   = $TasksToRemove }
+
+    & $ScriptPath @DebloatParameters
+}
+catch {
+    Write-Error "De-Bloat failed: $_" -ErrorAction Continue
+    exit 1
+}
+exit 0
