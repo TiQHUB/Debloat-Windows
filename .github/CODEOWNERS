@@ -1,0 +1,6 @@
+# Changes to these paths need review from a TiQHUB owner
+/.github/                  @m-nithinkumar @tiqhub-tech
+/SECURITY.md               @m-nithinkumar @tiqhub-tech
+/DebloatWindows.ps1        @m-nithinkumar @tiqhub-tech
+/DebloatWindows.zip        @m-nithinkumar @tiqhub-tech
+/debloat-intune-script.ps1 @m-nithinkumar @tiqhub-tech

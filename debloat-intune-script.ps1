@@ -26,7 +26,7 @@ $TasksToRemove  = @()
 $StartMenuReset = 'true'
 
 $ZipUrl            = 'https://github.com/TiQHUB/Debloat-Windows/raw/main/DebloatWindows.zip'
-$ExpectedZipSha256 = '2EFB246DD7A88D71CDED6E1EB59139A71C478A0AC3D4B9D4A3B8B77BCC0963CE'
+$ExpectedZipSha256 = 'C2F450D14B308AF99957D7CF01ED9B13C8FDED1D9FA07033827E32B6F5F0D893'
 
 $DebloatFolder = Join-Path -Path $env:ProgramData -ChildPath 'Debloat'
 $SidSystem     = '*S-1-5-18'

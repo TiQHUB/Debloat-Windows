@@ -258,10 +258,34 @@ function Test-TrustedPublisher {
     if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) { return $false }
     $Signature = Get-AuthenticodeSignature -LiteralPath $FilePath
     if ($Signature.Status -ne 'Valid' -or $Signature.SignerCertificate.Subject -notmatch $Publisher) {
-        write-output "Signature check failed for $FilePath (status $($Signature.Status), signer $($Signature.SignerCertificate.Subject)). Not running it."
+        # Write-Warning, not Write-Output: output would join the return value and make a failed check truthy.
+        Write-Warning "Signature check failed for $FilePath (status $($Signature.Status), signer $($Signature.SignerCertificate.Subject)). Not running it."
         return $false
     }
     return $true
+}
+
+function Get-VerifiedFile {
+    <# Downloads $Uri to $OutFile only when the file's SHA-256 matches $Sha256. Returns $true or $false.
+       These files come from a third-party GitHub repo and run or load as SYSTEM, so a changed file is not used.
+       To update a pin: download the new file, review it, then (Get-FileHash <file> -Algorithm SHA256).Hash #>
+    param ([Parameter(Mandatory)][string]$Uri, [Parameter(Mandatory)][string]$OutFile, [Parameter(Mandatory)][string]$Sha256)
+    $TempFile = "$OutFile.download"
+    try {
+        Invoke-WebRequest -Uri $Uri -OutFile $TempFile -UseBasicParsing -ErrorAction Stop
+        $ActualHash = (Get-FileHash -LiteralPath $TempFile -Algorithm SHA256).Hash
+        if ($ActualHash -ne $Sha256.ToUpperInvariant()) {
+            Write-Warning "Hash mismatch for $Uri (expected $Sha256, got $ActualHash). Not using it."
+            return $false
+        }
+        Move-Item -LiteralPath $TempFile -Destination $OutFile -Force
+        return $true
+    } catch {
+        Write-Warning "Download of $Uri failed: $($_.Exception.Message)"
+        return $false
+    } finally {
+        Remove-Item -LiteralPath $TempFile -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function Remove-CustomScheduledTasks
@@ -959,7 +983,8 @@ $Name6 = "EnableFirstLogonAnimation"
 New-ItemProperty -Path $registryPath -Name $name1 -Value 1 -PropertyType DWord -Force
 New-ItemProperty -Path $registryPath -Name $name2 -Value 1 -PropertyType DWord -Force
 New-ItemProperty -Path $registryPath -Name $name3 -Value 1 -PropertyType DWord -Force
-New-ItemProperty -Path $registryPath -Name $name4 -Value 3 -PropertyType DWord -Force
+# ProtectYourPC 1 = recommended protection (automatic updates stay on); 3 turned automatic protection off
+New-ItemProperty -Path $registryPath -Name $name4 -Value 1 -PropertyType DWord -Force
 New-ItemProperty -Path $registryPath -Name $name5 -Value 1 -PropertyType DWord -Force
 New-ItemProperty -Path $registryPath2 -Name $name6 -Value 0 -PropertyType DWord -Force
 
@@ -1728,7 +1753,7 @@ if ($AllowStartMenuReset -eq 'true')
         {
             MkDir -Path "C:\Users\Default\AppData\Local\Packages\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\LocalState" -Force -ErrorAction SilentlyContinue | Out-Null
             $starturl = "https://github.com/andrew-s-taylor/public/raw/main/De-Bloat/start2.bin"
-            invoke-webrequest -uri $starturl -outfile "C:\Users\Default\AppData\Local\Packages\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\LocalState\Start2.bin"
+            $null = Get-VerifiedFile -Uri $starturl -OutFile "C:\Users\Default\AppData\Local\Packages\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\LocalState\Start2.bin" -Sha256 'CE8BA6CB7B7653B0C5D9BF781B0F5CD9AD21AA036ED0C2B27D15D7B10D8DE575'
         }
     }
 } else
@@ -2323,9 +2348,10 @@ if ($manufacturer -like "*HP*")
     ##Remove HP Connect Optimizer if setup.exe exists
     if (test-path -Path 'C:\Program Files (x86)\InstallShield Installation Information\{6468C4A5-E47E-405F-B675-A70A70983EA6}\setup.exe')
     {
-        invoke-webrequest -uri "https://raw.githubusercontent.com/andrew-s-taylor/public/main/De-Bloat/HPConnOpt.iss" -outfile "C:\ProgramData\Debloat\HPConnOpt.iss"
-
-        &'C:\Program Files (x86)\InstallShield Installation Information\{6468C4A5-E47E-405F-B675-A70A70983EA6}\setup.exe' @('-s', '-f1C:\ProgramData\Debloat\HPConnOpt.iss')
+        if (Get-VerifiedFile -Uri "https://raw.githubusercontent.com/andrew-s-taylor/public/main/De-Bloat/HPConnOpt.iss" -OutFile "C:\ProgramData\Debloat\HPConnOpt.iss" -Sha256 '4175E11AF7A7C80F85F97F0A197071D8B9ABC45D1419F3EA584E0CA11A2E07EE')
+        {
+            &'C:\Program Files (x86)\InstallShield Installation Information\{6468C4A5-E47E-405F-B675-A70A70983EA6}\setup.exe' @('-s', '-f1C:\ProgramData\Debloat\HPConnOpt.iss')
+        }
     }
     ##Remove HP Data Science Stack Manager
     if (test-path -Path 'C:\Program Files\HP\Z By HP Data Science Stack Manager\Uninstall Z by HP Data Science Stack Manager.exe')
@@ -3090,9 +3116,9 @@ if ($manufacturer -like "Lenovo")
     $lvs = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*", "HKLM:\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*" | Where-Object DisplayName -eq "Lenovo Vantage Service"
     if (!([string]::IsNullOrEmpty($lvs.QuietUninstallString)))
     {
-        $uninstall = "cmd /c " + $lvs.QuietUninstallString
-        write-output $uninstall
-        Invoke-Expression $uninstall
+        # Pass the uninstall string to cmd.exe as data. Invoke-Expression would also run any PowerShell in it.
+        write-output "Running Lenovo Vantage Service uninstall: $($lvs.QuietUninstallString)"
+        Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList "/s /c `"$($lvs.QuietUninstallString)`"" -Wait -NoNewWindow
     }
 
     # Uninstall Lenovo Smart
@@ -3113,9 +3139,8 @@ if ($manufacturer -like "Lenovo")
     if (Test-Path $path)
     {
         write-output "ImController.InfInstaller.exe exists"
-        $uninstall = "cmd /c " + $path + " -uninstall"
-        write-output $uninstall
-        Invoke-Expression $uninstall
+        write-output "Running $path -uninstall"
+        Start-Process -FilePath $path -ArgumentList '-uninstall' -Wait -NoNewWindow
     } else
     {
         write-output "ImController.InfInstaller.exe does not exist"
@@ -3991,10 +4016,11 @@ if ($mcafeeinstalled -eq "true")
     # Set Save Directory
     $destination = 'C:\ProgramData\Debloat\mcafee.zip'
 
-    #Download the file
-    Invoke-WebRequest -Uri $URL -OutFile $destination -Method Get
-
-    Expand-Archive $destination -DestinationPath "C:\ProgramData\Debloat" -Force
+    #Download the file and extract it only if its hash matches the reviewed copy
+    if (Get-VerifiedFile -Uri $URL -OutFile $destination -Sha256 'CBFCD1CE6C2CCF6B297CB7C46B916EEAA9165CAB701E4C2F26A381173596256F')
+    {
+        Expand-Archive $destination -DestinationPath "C:\ProgramData\Debloat" -Force
+    }
 
     write-output "Removing McAfee"
     # Automate Removal and kill services
@@ -4010,11 +4036,12 @@ if ($mcafeeinstalled -eq "true")
     # Set Save Directory
     $destination = 'C:\ProgramData\Debloat\mcafeenew.zip'
 
-    #Download the file
-    Invoke-WebRequest -Uri $URL -OutFile $destination -Method Get
-
-    New-Item -Path "C:\ProgramData\Debloat\mcnew" -ItemType Directory
-    Expand-Archive $destination -DestinationPath "C:\ProgramData\Debloat\mcnew" -Force
+    #Download the file and extract it only if its hash matches the reviewed copy
+    if (Get-VerifiedFile -Uri $URL -OutFile $destination -Sha256 '231264F76973F7F9A27AD7A3BD9FEDE8451584968511F320E7FF3B5378E231B4')
+    {
+        New-Item -Path "C:\ProgramData\Debloat\mcnew" -ItemType Directory -Force | Out-Null
+        Expand-Archive $destination -DestinationPath "C:\ProgramData\Debloat\mcnew" -Force
+    }
 
     write-output "Removing McAfee"
     # Automate Removal and kill services
